@@ -5,7 +5,7 @@
   <p>A local-first Windows screen recorder and motion editor inspired by Screen Studio and FocuSee.</p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-9.8.0-10b981?style=flat-square" alt="Version 9.8.0" />
+    <img src="https://img.shields.io/badge/version-9.8.3-10b981?style=flat-square" alt="Version 9.8.3" />
     <img src="https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows" />
     <img src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri 2" />
     <img src="https://img.shields.io/badge/Rust-native-orange?style=flat-square&logo=rust" alt="Rust" />
@@ -22,7 +22,7 @@ as synchronized editable sources. Its editor adds automatic or manual camera
 movement, captions, cursor styling, backgrounds, annotations, and polished
 exports without uploading recordings to a cloud service.
 
-See [the 9.8.0 release notes](docs/release-9.8.0.md) for full Snap, Recorder-only and Editor-only builds.
+See [the 9.8.3 release notes](docs/release-9.8.3.md) for recorder fixes and full Snap, Recorder-only and Editor-only builds.
 
 ## What Snap includes
 
@@ -67,25 +67,29 @@ See [the editor guide](docs/editor.md) for controls and limitations.
 - Internet access on first use if FFmpeg or offline caption dependencies need installation
 - A current Windows display driver is recommended. Snap tries NVENC, AMD AMF,
   Intel Quick Sync, and Windows Media Foundation. CPU compatibility encoding
-  requires explicit opt-in in manual recording settings; it is never automatic.
+  requires explicit opt-in in Settings; the choice applies in Automatic and Manual modes.
 
-Snap can install FFmpeg and the offline whisper.cpp caption engine when they
-are missing. Verified caption binaries and the multilingual speech model are
-stored per user and reused instead of being downloaded for every project.
+The Windows installer includes a checksum-pinned FFmpeg engine. Standalone
+EXEs install that same verified engine per user on first recording if needed,
+without WinGet or administrator access. Older PATH installations remain intact.
+Caption binaries and speech models are installed separately and reused.
 
-Automatic performance mode is the default. It verifies a working hardware
-encoder and records native pixels at 60 FPS, with resolution-dependent bitrate
-within 12–50 Mbps. Manual mode provides
+Automatic performance mode defaults to 30 FPS, at most 1080p/10 Mbps on larger
+discrete GPUs or 720p/6 Mbps on shared-memory/small adapters. The actual capture
+pipeline verifies encoder startup; no synthetic benchmark blocks a mode click.
+Manual mode provides
 24/30/60 FPS, 2–50 Mbps bitrate, native/1080p/720p limits, and an explicit CPU
 compatibility option. Camera capture is opt-in and defaults off.
 
 Before recording, Snap saves and unmounts the editor preview to release its
 video decoders, audio contexts, cached images, and frame callbacks. Capture
 startup, pause/resume, and stop are serialized on a lifecycle lock outside the
-media loops. Device initialization and other blocking work run off the UI and
-async runtime threads. The live screen path keeps frames on the GPU and runs
-its encoder below normal CPU priority with bounded frame buffering where
-supported by FFmpeg; it does not silently switch to CPU frame readback.
+media loops. Device discovery and recording recovery run outside the window
+event loop, and results appear independently. Capture prefers GPU-resident
+frames and runs below normal CPU priority with bounded buffering. When a driver
+rejects GPU resizing textures, a single-thread native resize preserves the
+selected display and requested dimensions while retaining hardware encoding.
+CPU encoding itself still requires explicit opt-in.
 
 For older laptops, manual 720p/30 lowers the capture workload; selecting a
 smaller recording region can retain readable text without capturing a large

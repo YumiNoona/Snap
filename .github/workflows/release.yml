@@ -32,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Stage the verified Windows recording engine
+        run: node scripts/prepare-media-engine.mjs
+
       - name: Verify source and editor behavior
         run: |
           npm run check:source
@@ -55,11 +58,11 @@ jobs:
           releaseName: "Snap v__VERSION__"
           releaseBody: |
             - Three standalone editions: full Snap, Snap Recorder and Snap Editor.
-            - Recording tracks no longer label trailing empty sequence time as a Gap clip.
-            - Auto Clips has quieter switches, side-by-side preview/settings and a bottom moments tray.
-            - Drag the output picture to reframe camera and gameplay separately; each moment retains its own framing.
-            - Natural clip edges, short audio edge ramps and reused caption speech reduce abrupt cuts and duplicate processing.
-            - Auto Clips and Refine have distinct navigation icons. Original timeline navigation remains available.
+            - Fixed static window and custom-region capture stalls and header-only recording failures with a pinned, verified Windows capture engine.
+            - Recorder controls respond during independent device discovery; preparation and save errors stay visible.
+            - Lower-load Automatic recording, matching GPU encoder selection, compatible resizing, and working opt-in CPU encoding.
+            - Windows installer includes the capture engine; portable builds install it once when needed without WinGet.
+            - Full validation details and hardware limits are documented in docs/release-9.8.3.md.
           releaseDraft: false
           prerelease: false
           uploadUpdaterJson: true

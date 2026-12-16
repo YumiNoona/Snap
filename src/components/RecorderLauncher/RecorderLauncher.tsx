@@ -93,11 +93,12 @@ function formatRecordingSize(bytes: number): string {
 
 export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onOpenSettings }: Props) {
   const [targets, setTargets] = useState<DisplayTarget[]>([]);
+  const [starting, setStarting] = useState(false);
   const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
   const [cameraDevices, setCameraDevices] = useState<CameraDevice[]>([]);
   const [selectedTarget, setSelectedTarget] = useState("");
   const [selectedCamera, setSelectedCamera] = useState(() => localStorage.getItem("snap.selectedCamera") || "disabled");
-  const [selectedMic, setSelectedMic] = useState(() => localStorage.getItem("snap.selectedMic") || "");
+  const [selectedMic, setSelectedMic] = useState(() => localStorage.getItem("snap.selectedMic") || "disabled");
   const [selectedSpeaker, setSelectedSpeaker] = useState(() => {
     // Migrate older builds that silently persisted a concrete endpoint while
     // presenting it as the default. The new default follows Windows and
@@ -119,6 +120,10 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
   const [showFileMenu, setShowFileMenu] = useState(false);
   const [recordingSearch, setRecordingSearch] = useState("");
   const [showRegionSelector, setShowRegionSelector] = useState(false);
+  useEffect(() => {
+    document.body.classList.toggle("selecting-region", showRegionSelector);
+    return () => document.body.classList.remove("selecting-region");
+  }, [showRegionSelector]);
   const [regionScreen, setRegionScreen] = useState({ x: 0, y: 0, scale: 1 });
   const [showFileBrowser, setShowFileBrowser] = useState(false);
   const [fileList, setFileList] = useState<{ name: string; path: string; size: number }[]>([]);
@@ -202,7 +207,7 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
         beginElapsedClock();
         setProcessingRecording(false);
         setRecording(true);
-        setRecordStatus("Recording");
+        setRecordStatus(payload.error ? "Recording with a device warning. Some camera or audio tracks could not start. Check the selected devices before your next recording." : "Recording");
       }
       else if (payload.phase === "pausing") setRecordStatus("Pausing…");
       else if (payload.phase === "resuming") setRecordStatus("Resuming…");
@@ -331,41 +336,29 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
 
   // ── Load devices ───────────────────────────────────────────────────────
   useEffect(() => {
-    (async () => {
-      // Device APIs are independent and some Bluetooth/USB drivers take
-      // seconds to answer. Discover them concurrently so one slow microphone
-      // cannot make the whole launcher appear frozen.
-      const [cameraResult, targetResult, audioResult] = await Promise.allSettled([
-        invoke<CameraDevice[]>("enumerate_video_devices"),
-        invoke<DisplayTarget[]>("enumerate_targets"),
-        invoke<AudioDevice[]>("enumerate_audio_devices"),
-      ]);
-      if (cameraResult.status === "fulfilled") {
-        const cameras = cameraResult.value;
+    let cancelled = false;
+    // Apply each result as soon as it arrives. Waiting for all three kept
+    // Full Screen unavailable until the slowest USB/Bluetooth driver replied.
+    void invoke<CameraDevice[]>("enumerate_video_devices").then((cameras) => {
+        if (cancelled) return;
         setCameraDevices(cameras);
         setSelectedCamera((current) => current === "disabled" || cameras.some((camera) => camera.id === current) ? current : "disabled");
-      } else {
-        console.error("Failed to enumerate cameras:", cameraResult.reason);
-      }
-      if (targetResult.status === "fulfilled") {
-        const t = targetResult.value;
+    }).catch((error) => console.warn("Failed to enumerate cameras:", error));
+    void invoke<DisplayTarget[]>("enumerate_targets").then((t) => {
+        if (cancelled) return;
         setTargets(t);
         const firstMonitor = t.find((x) => x.target_type === "monitor");
         if (firstMonitor) setSelectedTarget(firstMonitor.id);
-      } else {
-        console.error("Failed to enumerate targets:", targetResult.reason);
-      }
-      if (audioResult.status === "fulfilled") {
-        const d = audioResult.value;
+    }).catch((error) => { if (!cancelled) setRecordStatus(`Cannot find displays: ${userError(error)}`); });
+    void invoke<AudioDevice[]>("enumerate_audio_devices").then((d) => {
+        if (cancelled) return;
         setAudioDevices(d);
         const microphones = d.filter((device) => device.device_type === "microphone");
         const speakers = d.filter((device) => device.device_type === "speaker");
         setSelectedMic((current) => current === "disabled" || microphones.some((device) => device.id === current) ? current : "default");
         setSelectedSpeaker((current) => current === "disabled" || speakers.some((device) => device.id === current) ? current : "default");
-      } else {
-        console.error("Failed to enumerate audio devices:", audioResult.reason);
-      }
-    })();
+    }).catch((error) => console.warn("Failed to enumerate audio devices:", error));
+    return () => { cancelled = true; };
   }, []);
 
   const [shutterFlash, setShutterFlash] = useState(false);
@@ -375,6 +368,8 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
   const startRecording = async (targetId: string, captureRegion: { x: number; y: number; w: number; h: number } | null = null) => {
     if (startingRef.current || recording) return;
     startingRef.current = true;
+    setStarting(true);
+    setRecordStatus("Preparing recording…");
     lastDataDirRef.current = "";
     if (elapsedRef.current) { clearInterval(elapsedRef.current); elapsedRef.current = null; }
     recordingStartedAtRef.current = 0;
@@ -407,7 +402,7 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
           recordingOptions = savedProfile.options;
           setRecordStatus(`Automatic: ${savedProfile.summary}`);
         } else {
-          setRecordStatus("Checking hardware for native 60 FPS recording…");
+          setRecordStatus("Choosing a low-load recording profile…");
           let recommendation: RecordingRecommendation;
           try {
             recommendation = await invoke<RecordingRecommendation>("recommend_recording_options", { targetId });
@@ -433,13 +428,16 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
           setRecordStatus(`Automatic: ${recommendation.summary}`);
         }
       }
+      // The user's compatibility choice applies in Automatic mode too. A
+      // saved profile must never silently turn this explicit opt-in off/on.
+      recordingOptions = { ...recordingOptions, allowSoftwareEncoder: settings.allowSoftwareEncoder };
       try {
-        await invoke("recording_preflight", { outputPath: videoPath, expectedSeconds: 3600, bitrateMbps: recordingOptions.bitrateMbps });
+        await invoke("recording_preflight", { outputPath: videoPath, expectedSeconds: 60, bitrateMbps: recordingOptions.bitrateMbps });
       } catch (preflightError) {
         if (!String(preflightError).toLowerCase().includes("ffmpeg")) throw preflightError;
         setRecordStatus("Installing the required FFmpeg video engine…");
         await invoke("install_ffmpeg");
-        await invoke("recording_preflight", { outputPath: videoPath, expectedSeconds: 3600, bitrateMbps: recordingOptions.bitrateMbps });
+        await invoke("recording_preflight", { outputPath: videoPath, expectedSeconds: 60, bitrateMbps: recordingOptions.bitrateMbps });
       }
       const preferredPaths = recordingDataPaths(videoPath);
       const prepared = await invoke<{ dataDir: string; logPath: string }>("prepare_recording_data", {
@@ -470,7 +468,10 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
         // region unknown — editor falls back to full-desktop mapping
       }
       regionRef.current = region;
-      await invoke<RecordingSessionSnapshot>("start_recording_session", {
+      // Hide the launcher before the first captured frame, after all visible
+      // preflight/download feedback. Native countdown remains on the desktop.
+      if (settings.minimizeWhileRecording) await getCurrentWindow().minimize().catch(() => {});
+      const started = await invoke<RecordingSessionSnapshot>("start_recording_session", {
         request: {
           sessionId,
           targetId,
@@ -495,7 +496,7 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
 
       setRecording(true);
       setIsPaused(false);
-      setRecordStatus("Recording");
+      setRecordStatus(started.error ? "Recording with a device warning. Some camera or audio tracks could not start. Check the selected devices before your next recording." : "Recording");
       startingRef.current = false;
       await invoke("update_recording_session", { dataDir: audioDir, videoPath, status: "recording", error: null }).catch(() => {});
 
@@ -530,6 +531,11 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
         await invoke("update_recording_session", { dataDir: lastDataDirRef.current, videoPath: lastVideoRef.current, status: "failed", error: String(e) }).catch(() => {});
       }
       await invoke("set_editor_suspended_for_recording", { suspended: false }).catch(() => {});
+      const launcher = getCurrentWindow();
+      void launcher.unminimize().then(() => launcher.show()).catch(() => {});
+    } finally {
+      startingRef.current = false;
+      setStarting(false);
     }
   };
 
@@ -541,6 +547,10 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
     setRecordStatus("");
     setProcessingRecording(true);
     setProcessingMessage("Closing video and audio streams…");
+    // The launcher is normally minimized during capture. Restore it so both
+    // finalization feedback and any failure are visible after the dock closes.
+    const launcher = getCurrentWindow();
+    void launcher.unminimize().then(() => launcher.show()).catch(() => {});
 
     // A stop click must have immediate visual acknowledgement. The native
     // finalization can take a few seconds, but leaving the recording dock and
@@ -572,7 +582,7 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
     pausedRef.current = false;
     pauseTransitionRef.current = false;
     activeSessionIdRef.current = "";
-    setRecordStatus(failures.length > 0 ? `Recording needs attention: ${userError(failures.join(" · "))}` : completionNotice ? "Recording saved with a track warning. Check audio and camera in the editor." : "");
+    setRecordStatus(failures.length > 0 ? `Recording needs attention: ${userError(failures.join(" · "))}` : completionNotice ? "Recording saved with a track warning. Check audio, camera and cursor data in the editor." : "");
     if (lastDataDirRef.current && lastVideoRef.current) {
       await invoke("update_recording_session", {
         dataDir: lastDataDirRef.current,
@@ -603,6 +613,7 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
   };
 
   const handleFullScreen = async () => {
+    if (startingRef.current || recording || processingRecording) return;
     const monitor = targets.find((t) => t.id === selectedTarget && t.target_type === "monitor")
       ?? targets.find((t) => t.target_type === "monitor");
     if (!monitor) { setRecordStatus("No monitor found"); return; }
@@ -611,6 +622,8 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
   };
 
   const handleWindow = () => {
+    if (startingRef.current || recording || processingRecording) return;
+    setRecordStatus("Opening window picker…");
     invoke("open_window_picker_window").catch((error) => setRecordStatus(`Cannot open window picker: ${userError(error)}`));
   };
 
@@ -621,6 +634,8 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
   windowTargetHandlerRef.current = handlePickWindow;
 
   const handleCustom = async () => {
+    if (startingRef.current || recording || processingRecording) return;
+    setRecordStatus("Opening region selector…");
     try {
       const bounds = await invoke<{ x: number; y: number; w: number; h: number }>("begin_region_selection");
       setRegionScreen({ x: bounds.x, y: bounds.y, scale: window.devicePixelRatio || 1 });
@@ -663,6 +678,7 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
   };
 
   const handleDevice = () => {
+    if (startingRef.current || recording || processingRecording) return;
     invoke("open_device_window").catch((error) => setRecordStatus(`Cannot open device capture: ${userError(error)}`));
   };
 
@@ -968,10 +984,11 @@ export default function RecorderLauncher({ onOpenEditor, onOpenTeleprompter, onO
         </div>
       )}
 
-      {(recordStatusIsActionable || recordStatus.startsWith("Recording saved.")) && (
+      {recordStatus && (!recording || recordStatus.startsWith("Recording with a device warning")) && !processingRecording && (
         <div className={`recording-status-toast ${recordStatusIsActionable ? "error" : ""}`} role={recordStatusIsActionable ? "alert" : "status"}>
+          {starting && <LoaderCircle size={14} className="spin" />}
           <span>{recordStatus}</span>
-          {!recording && <button onClick={() => setRecordStatus("")} aria-label="Dismiss status"><X size={13} /></button>}
+          {!starting && <button onClick={() => setRecordStatus("")} aria-label="Dismiss status"><X size={13} /></button>}
         </div>
       )}
 

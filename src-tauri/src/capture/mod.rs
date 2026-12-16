@@ -60,8 +60,8 @@ pub struct RecordingOptions {
 impl Default for RecordingOptions {
     fn default() -> Self {
         Self {
-            fps: 60,
-            bitrate_mbps: 24,
+            fps: 30,
+            bitrate_mbps: 10,
             max_width: None,
             max_height: None,
             allow_software_encoder: false,
@@ -120,16 +120,9 @@ pub struct RecordingRecommendation {
 
 impl GpuVendor {
     fn encoder_rank(self, name: &str) -> u8 {
-        // Media Foundation is the least intrusive live-recording path on
-        // Windows: the OS can schedule its hardware MFT alongside Chromium's
-        // video decoder/compositor instead of Snap opening a second vendor
-        // encoder session directly on the display adapter.  This matters on
-        // hybrid laptops and prevents long browser playback from being
-        // starved while recording. Vendor encoders remain hardware-only
-        // fallbacks when the display-remoting MFT cannot accept D3D11 frames.
-        if name.contains("Media Foundation") {
-            return 0;
-        }
+        // Prefer the encoder belonging to the capture adapter. Probing every
+        // vendor first opens unnecessary devices on hybrid laptops. MF remains
+        // a hardware fallback; the OS does not make it inherently cheaper.
         let preferred = match self {
             Self::Nvidia => "NVENC",
             Self::Amd => "AMD",
@@ -137,6 +130,8 @@ impl GpuVendor {
             Self::Other => "",
         };
         if !preferred.is_empty() && name.contains(preferred) {
+            0
+        } else if name.contains("Media Foundation") {
             1
         } else if name.contains("compatibility") {
             3
@@ -275,7 +270,7 @@ fn recording_preflight_blocking(
     }
     let available_bytes = fs2::available_space(parent)
         .map_err(|error| format!("Cannot inspect free disk space: {error}"))?;
-    let seconds = expected_seconds.unwrap_or(3600).clamp(60, 86_400);
+    let seconds = expected_seconds.unwrap_or(60).clamp(60, 86_400);
     let video_bytes_per_second = bitrate_mbps.unwrap_or(8).clamp(2, 50) * 125_000;
     let audio_bytes_per_second = 288_000u64;
     // Live fragments and the editor-ready file coexist during finalization.
@@ -287,68 +282,17 @@ fn recording_preflight_blocking(
     if available_bytes < required_bytes {
         return Err(format!("Not enough disk space. Snap needs at least {:.1} GB free for this recording estimate; {:.1} GB is available.", required_bytes as f64 / 1_073_741_824.0, available_bytes as f64 / 1_073_741_824.0));
     }
-    let ffmpeg_available = crate::process::background_command("ffmpeg")
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if !ffmpeg_available {
-        return Err(
-            "FFmpeg is unavailable. Install or bundle FFmpeg before recording.".to_string(),
-        );
-    }
-    let ffprobe_available = crate::process::background_command("ffprobe")
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if !ffprobe_available {
-        return Err("FFmpeg is unavailable because its ffprobe companion is missing. Reinstall the bundled FFmpeg package before recording.".to_string());
-    }
-    let filters = crate::process::background_command("ffmpeg")
-        .args(["-hide_banner", "-filters"])
-        .output()
-        .map_err(|error| format!("Unable to inspect FFmpeg capture support: {error}"))?;
-    let filter_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&filters.stdout),
-        String::from_utf8_lossy(&filters.stderr)
-    );
-    if !filter_text.contains("gfxcapture") && !filter_text.contains("ddagrab") {
-        return Err("The installed FFmpeg build has no Windows GPU capture filter. Install a current Gyan Essentials or Full build.".to_string());
-    }
-    let encoders = crate::process::background_command("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .map_err(|error| format!("Unable to inspect FFmpeg encoder support: {error}"))?;
-    let encoder_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&encoders.stdout),
-        String::from_utf8_lossy(&encoders.stderr)
-    );
-    if !["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf", "libx264"]
-        .iter()
-        .any(|encoder| encoder_text.contains(encoder))
-    {
-        return Err("The installed FFmpeg build contains no compatible H.264 encoder.".to_string());
-    }
+    require_capture_engine()?;
     Ok(RecordingPreflight {
         available_bytes,
         required_bytes,
-        ffmpeg_available,
+        ffmpeg_available: true,
         writable,
     })
 }
 
-/// Select a conservative profile for the display and the encoders that can
-/// actually start on this machine. The short synthetic probe is cached, so it
-/// runs once per adapter class rather than before every recording.
+/// Choose a low-load starting profile without opening encoder sessions.
+/// Only the real capture pipeline can verify that an encoder works.
 #[tauri::command]
 pub async fn recommend_recording_options(
     target_id: String,
@@ -361,129 +305,36 @@ pub async fn recommend_recording_options(
 fn recommend_recording_options_blocking(
     target_id: &str,
 ) -> std::result::Result<RecordingRecommendation, String> {
-    let ffmpeg_available = background_command("ffmpeg")
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if !ffmpeg_available {
-        return Err("FFmpeg is unavailable for the automatic performance check".to_string());
-    }
-    type RecommendationCache = Mutex<Vec<(GpuVendor, u64, u64, RecordingRecommendation)>>;
-    static CACHE: OnceLock<RecommendationCache> = OnceLock::new();
-
     let capability = target_gpu_capability(target_id);
-    let memory_bucket = capability.dedicated_video_memory / (512 * 1024 * 1024);
     let bounds = get_target_bounds(target_id.to_string())?;
-    let pixels = bounds.w.max(1) as u64 * bounds.h.max(1) as u64;
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    if let Some((_, _, _, recommendation)) = cache
-        .lock()
-        .map_err(|error| error.to_string())?
-        .iter()
-        .find(|(vendor, memory, size, _)| *vendor == capability.vendor && *memory == memory_bucket && *size == pixels)
-        .cloned()
-    {
-        return Ok(recommendation);
-    }
-
-    let mut candidates = vec![
-        ("NVIDIA NVENC", "h264_nvenc"),
-        ("AMD AMF", "h264_amf"),
-        ("Intel Quick Sync", "h264_qsv"),
-        ("Windows Media Foundation", "h264_mf"),
-    ];
-    candidates.sort_by_key(|(label, _)| capability.vendor.encoder_rank(label));
-    let working_hardware = candidates
-        .into_iter()
-        .find(|(_, encoder)| probe_h264_encoder(encoder));
-    let Some((label, _)) = working_hardware else {
-        return Err("No working hardware H.264 encoder was detected. Update your graphics driver, or explicitly choose manual CPU compatibility recording in Settings.".to_string());
-    };
-    let options = RecordingOptions {
-        fps: 60,
-        bitrate_mbps: native_capture_bitrate(pixels),
-        max_width: None,
-        max_height: None,
-        allow_software_encoder: false,
-    };
-    let encoder = label.to_string();
-    let hardware_encoding = true;
-    let summary = format!("{}x{} native pixels at 60 FPS and {} Mbps using {label}; hardware-only capture", bounds.w, bounds.h, options.bitrate_mbps);
-    let recommendation = RecordingRecommendation {
+    let options = automatic_options(capability, bounds.w.max(2) as u32, bounds.h.max(2) as u32);
+    let (width, height) = constrained_size(bounds.w.max(2) as u32, bounds.h.max(2) as u32, options);
+    Ok(RecordingRecommendation {
         options,
-        encoder,
-        hardware_encoding,
-        summary,
+        encoder: "Automatic hardware selection".into(),
+        hardware_encoding: true,
+        summary: format!("{width}×{height} at {} FPS, {} Mbps; hardware encoder selected at capture startup", options.fps, options.bitrate_mbps),
+    })
+}
+
+fn automatic_options(capability: GpuCapability, width: u32, height: u32) -> RecordingOptions {
+    // Reserve headroom for the application being recorded. Shared-memory and
+    // small GPUs use 720p; larger discrete adapters use at most 1080p. 60 FPS
+    // and native 4K remain available as deliberate manual choices.
+    let shared = capability.dedicated_video_memory < 2 * 1024 * 1024 * 1024;
+    let mut options = RecordingOptions {
+        max_width: Some(if shared { 1280 } else { 1920 }),
+        max_height: Some(if shared { 720 } else { 1080 }),
+        ..RecordingOptions::default()
     };
-    cache.lock().map_err(|error| error.to_string())?.push((
-        capability.vendor,
-        memory_bucket,
-        pixels,
-        recommendation.clone(),
-    ));
-    Ok(recommendation)
-}
-
-fn native_capture_bitrate(pixels: u64) -> u32 {
-    ((pixels as f64 / (1920.0 * 1080.0) * 24.0).ceil() as u32).clamp(12, 50)
-}
-
-fn probe_h264_encoder(encoder: &str) -> bool {
-    let mut command = background_command("ffmpeg");
-    command.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=black:s=640x360:r=30:d=0.15",
-        "-frames:v",
-        "4",
-        "-c:v",
-        encoder,
-    ]);
-    if encoder == "h264_mf" {
-        command.args(["-hw_encoding", "1"]);
-    }
-    command
-        .args(["-f", "null", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    let (w, h) = constrained_size(width, height, options);
+    options.bitrate_mbps = if u64::from(w) * u64::from(h) <= 1280 * 720 { 6 } else { 10 };
+    options
 }
 
 #[tauri::command]
 pub async fn install_ffmpeg() -> std::result::Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let output = crate::process::background_command("winget.exe")
-            .args([
-                "install",
-                "--id",
-                "Gyan.FFmpeg.Essentials",
-                "--exact",
-                "--silent",
-                "--accept-package-agreements",
-                "--accept-source-agreements",
-                "--disable-interactivity",
-            ])
-            .output()
-            .map_err(|error| format!("Windows Package Manager is unavailable: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "FFmpeg installation failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        Ok("FFmpeg installed. Snap can now record and export video.".to_string())
-    })
+    tauri::async_runtime::spawn_blocking(crate::media_engine::install)
     .await
     .map_err(|error| format!("FFmpeg installer failed: {error}"))?
 }
@@ -509,8 +360,6 @@ static STATE: Mutex<Option<CaptureHandle>> = Mutex::new(None);
 pub(crate) fn recording_is_active() -> bool {
     STATE.lock().map(|state| state.is_some()).unwrap_or(true)
 }
-static GFXCAPTURE_AVAILABLE: OnceLock<bool> = OnceLock::new();
-static BOUNDED_FILTER_QUEUE_AVAILABLE: OnceLock<bool> = OnceLock::new();
 const RESILIENT_MP4_MOVFLAGS: &str = "+frag_keyframe+empty_moov+default_base_moof";
 const EDITOR_READY_MOVFLAGS: &str = "+faststart";
 
@@ -571,7 +420,8 @@ pub async fn window_preview(target_id: String) -> std::result::Result<Option<Vec
         }
         // Static windows may emit only one WGC frame. Do not discard initial
         // frames waiting for a repaint; the picker validates image content.
-        let source = format!("gfxcapture=hwnd={}:capture_cursor=0:capture_border=0:display_border=0:max_framerate=10:width=384:height=216:resize_mode=scale_aspect:output_fmt=8bit,hwdownload,format=bgra", window.0 as usize);
+        let preview_pacing = if capture_features().is_ok_and(|features| features.idle_frames) { ":dup_frames=0" } else { "" };
+        let source = format!("gfxcapture=hwnd={}:capture_cursor=0:capture_border=0:display_border=0{preview_pacing}:max_framerate=10:width=384:height=216:resize_mode=scale_aspect:output_fmt=8bit,hwdownload,format=bgra", window.0 as usize);
         let mut command = background_command("ffmpeg");
         command.args(["-hide_banner", "-v", "error", "-filter_complex", &source, "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "5", "-f", "image2pipe", "pipe:1"])
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -583,11 +433,7 @@ pub async fn window_preview(target_id: String) -> std::result::Result<Option<Vec
             bytes
         });
         let stderr = child.stderr.take();
-        let error_reader = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(stderr) = stderr { let _ = stderr.take(8192).read_to_end(&mut bytes); }
-            String::from_utf8_lossy(&bytes).into_owned()
-        });
+        let error_reader = thread::spawn(move || stderr.map(read_diagnostics).unwrap_or_default());
         let started = Instant::now();
         let success = loop {
             match child.try_wait() {
@@ -627,35 +473,41 @@ fn widestr_to_string(wide: &[u16]) -> String {
     String::from_utf16_lossy(&wide[..len])
 }
 
-fn has_gfxcapture() -> bool {
-    *GFXCAPTURE_AVAILABLE.get_or_init(|| {
-        background_command("ffmpeg")
-            .args(["-hide_banner", "-h", "filter=gfxcapture"])
-            .stdin(Stdio::null())
-            .output()
-            .map(|output| {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                output.status.success()
-                    && (stdout.contains("Filter gfxcapture")
-                        || stderr.contains("Filter gfxcapture"))
-            })
-            .unwrap_or(false)
-    })
+#[derive(Clone, Copy)]
+struct CaptureFeatures { idle_frames: bool, bounded_queue: bool }
+
+fn capture_features() -> std::result::Result<CaptureFeatures, String> {
+    // Cache by executable path, not for the lifetime of Snap: installation can
+    // replace a PATH engine while the launcher remains open.
+    static CACHE: OnceLock<Mutex<Option<(std::path::PathBuf, CaptureFeatures)>>> = OnceLock::new();
+    let path = crate::process::media_tool_path("ffmpeg").ok_or("[capture-engine] FFmpeg is unavailable")?;
+    let mut cache = CACHE.get_or_init(|| Mutex::new(None)).lock().map_err(|e| e.to_string())?;
+    if let Some((cached_path, features)) = cache.as_ref() {
+        if *cached_path == path { return Ok(*features); }
+    }
+    let mut help = background_command(&path);
+    help.args(["-hide_banner", "-h", "filter=gfxcapture"]);
+    let output = crate::process::probe_output(help).map_err(|e| format!("[capture-engine] Cannot inspect FFmpeg: {e}"))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let mut help = background_command(&path);
+    help.args(["-hide_banner", "-h", "full"]);
+    let full = crate::process::probe_output(help).map_err(|e| format!("[capture-engine] Cannot inspect FFmpeg: {e}"))?;
+    let bounded_queue = String::from_utf8_lossy(&full.stdout).contains("filter_buffered_frames") || String::from_utf8_lossy(&full.stderr).contains("filter_buffered_frames");
+    let features = CaptureFeatures { idle_frames: output.status.success() && text.contains("dup_frames"), bounded_queue };
+    *cache = Some((path, features));
+    Ok(features)
 }
 
-fn has_bounded_filter_queue() -> bool {
-    *BOUNDED_FILTER_QUEUE_AVAILABLE.get_or_init(|| {
-        background_command("ffmpeg")
-            .args(["-hide_banner", "-h", "full"])
-            .stdin(Stdio::null())
-            .output()
-            .map(|output| {
-                String::from_utf8_lossy(&output.stdout).contains("filter_buffered_frames")
-                    || String::from_utf8_lossy(&output.stderr).contains("filter_buffered_frames")
-            })
-            .unwrap_or(false)
-    })
+fn require_capture_engine() -> std::result::Result<(), String> {
+    if !capture_features()?.idle_frames {
+        return Err("[capture-engine] FFmpeg needs the Windows idle-frame capture fix. Update the video engine before recording.".into());
+    }
+    let mut command = background_command("ffprobe");
+    command.arg("-version");
+    if !crate::process::probe_output(command).is_ok_and(|output| output.status.success()) {
+        return Err("[capture-engine] FFmpeg's ffprobe companion is unavailable".into());
+    }
+    Ok(())
 }
 
 fn constrained_size(width: u32, height: u32, options: RecordingOptions) -> (u32, u32) {
@@ -677,7 +529,7 @@ fn constrained_size(width: u32, height: u32, options: RecordingOptions) -> (u32,
 fn gfxcapture_common(width: u32, height: u32, options: RecordingOptions) -> String {
     let (output_width, output_height) = constrained_size(width, height, options);
     format!(
-        "capture_cursor=0:capture_border=0:display_border=0:max_framerate={}:width={output_width}:height={output_height}:resize_mode=scale_aspect:output_fmt=8bit",
+        "capture_cursor=0:capture_border=0:display_border=0:dup_frames=1:max_framerate={}:width={output_width}:height={output_height}:resize_mode=scale_aspect:output_fmt=8bit",
         options.fps
     )
 }
@@ -758,18 +610,20 @@ fn duplication_source(output_index: u32, width: u32, height: u32, options: Recor
     // Avoid allocating a scaler's video-encoder texture on drivers that cannot
     // support it, especially when no resizing is needed in the first place.
     if w == width && h == height { capture } else {
-        format!("{capture},scale_d3d11=width={w}:height={h}:format=bgra")
+        format!("{capture},scale_d3d11=width={w}:height={h}:format=nv12")
     }
 }
 
 // ── Enumerate targets (runs fine on any thread) ──────────────────────────────
 
 #[tauri::command]
-pub fn enumerate_targets() -> std::result::Result<Vec<DisplayTarget>, String> {
-    let mut targets = Vec::new();
-    enumerate_monitors(&mut targets).map_err(|e| format!("{e}"))?;
-    enumerate_windows(&mut targets);
-    Ok(targets)
+pub async fn enumerate_targets() -> std::result::Result<Vec<DisplayTarget>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut targets = Vec::new();
+        enumerate_monitors(&mut targets).map_err(|e| format!("{e}"))?;
+        enumerate_windows(&mut targets);
+        Ok(targets)
+    }).await.map_err(|e| format!("Display discovery failed: {e}"))?
 }
 
 fn enumerate_monitors(targets: &mut Vec<DisplayTarget>) -> Result<()> {
@@ -924,6 +778,7 @@ fn start_recording_blocking(
     options: Option<RecordingOptions>,
 ) -> std::result::Result<(), String> {
     let _analysis_guard = crate::auto_clips::before_capture()?;
+    require_capture_engine()?;
     if !Path::new(&output_path).is_absolute() || Path::new(&output_path).exists() {
         return Err("Recording requires a new absolute output path; existing recordings will not be overwritten".into());
     }
@@ -1080,29 +935,26 @@ fn run_capture_thread(
 
     // Full-screen games can bypass the compositor's desktop image. Capture
     // the selected output via Desktop Duplication, on its owning adapter.
-    // Never silently fall back to a compositor-only desktop or CPU readback.
+    // Keep the selected duplication target even if resizing needs compatible
+    // frame transfer on a driver that rejects GPU scaling textures.
     if hmonitor_from_id(target_id).is_some() && crop.is_none() {
         let (adapter, output) = duplication_target(target_id)?;
         let bounds = get_target_bounds(target_id.to_string())?;
         let source = duplication_source(output, bounds.w.max(2) as u32, bounds.h.max(2) as u32, options);
-        return run_segmented_gpu_capture(&source, "full display (game-compatible DXGI)", Some(adapter), &abs_path, options, gpu_vendor, runtime).map_err(|error| {
-            if source.contains("scale_d3d11") {
-                format!("{error} If your driver cannot create GPU scaling textures, select Native resolution in manual recording settings. Snap will not substitute a desktop-only or CPU capture path.")
-            } else { error }
-        });
+        return run_segmented_gpu_capture(&source, "full display (game-compatible DXGI)", Some(adapter), &abs_path, options, gpu_vendor, runtime);
     }
     // Prefer Windows.Graphics.Capture for windows and regions.
     // Its compositor-friendly monitor path does not hold Desktop Duplication's
     // output surface continuously, which can starve Chromium video overlays on
     // some hybrid/NVIDIA laptops even when Task Manager reports modest load.
-    if has_gfxcapture() {
+    if capture_features()?.idle_frames {
         if let Some((source, label)) = gfxcapture_source(target_id, crop, options) {
             return run_segmented_gpu_capture(
                 &source, &label, None, &abs_path, options, gpu_vendor, runtime,
             );
         }
     }
-    Err("This FFmpeg build cannot provide GPU-resident Windows capture for the selected target. Update FFmpeg in Settings and select the target again. Snap will not silently switch to CPU frame readback.".to_string())
+    Err("[capture-start] The selected screen or window is no longer available. Select the target again.".to_string())
 }
 
 fn run_segmented_gpu_capture(
@@ -1179,6 +1031,7 @@ fn run_segmented_gpu_capture(
         } else {
             // The encoder is alive again after a coordinated pause. Audio and
             // input remain paused until set_paused(false) observes this flag.
+            crate::input_hook::mark_capture_resume_with_lead(encoded_timeline);
             resume_ready.store(true, Ordering::Release);
         }
         if !summary.encoders.iter().any(|item| item == encoder) { summary.encoders.push(encoder.to_string()); }
@@ -1352,9 +1205,49 @@ fn spawn_gpu_capture(
     gpu_vendor: GpuVendor,
     excluded_encoders: &HashSet<String>,
 ) -> std::result::Result<SpawnedCapture, String> {
+    let result = spawn_gpu_capture_attempt(source, adapter, destination, options, gpu_vendor, excluded_encoders);
+    match result {
+        Err(error) if error.contains("[gpu-scaling]") => {
+            if let Some(fallback) = compatible_scaling_source(source) {
+                // Some drivers reject scale_d3d11's render-target/encoder
+                // texture array. Preserve the exact DDA target and requested
+                // dimensions using a bounded native resize. Encoding remains
+                // hardware-only unless the user explicitly enabled x264.
+                eprintln!("[Snap] GPU scaler unavailable; retrying hardware encoding with compatible frame transfer");
+                spawn_gpu_capture_attempt(&fallback, adapter, destination, options, gpu_vendor, excluded_encoders)
+            } else { Err(error) }
+        }
+        result => result,
+    }
+}
+
+fn compatible_scaling_source(source: &str) -> Option<String> {
+    let (capture, scale) = source.split_once(",scale_d3d11=width=")?;
+    let (width, rest) = scale.split_once(":height=")?;
+    let (height, _) = rest.split_once(":format=")?;
+    let width = width.parse::<u32>().ok()?;
+    let height = height.parse::<u32>().ok()?;
+    Some(format!("{capture},hwdownload,format=bgra,scale=width={width}:height={height}:flags=fast_bilinear,format=nv12"))
+}
+
+fn spawn_gpu_capture_attempt(
+    source: &str,
+    adapter: Option<u32>,
+    destination: &Path,
+    options: RecordingOptions,
+    gpu_vendor: GpuVendor,
+    excluded_encoders: &HashSet<String>,
+) -> std::result::Result<SpawnedCapture, String> {
     let destination = destination.to_string_lossy().to_string();
-    let qsv_source = format!("{source},hwmap=derive_device=qsv,format=qsv");
-    let software_source = format!("{source},hwdownload,format=bgra,format=yuv420p");
+    // QSV requires a YUV texture, not the BGRA produced by Windows capture.
+    let readback = source.contains("hwdownload");
+    let qsv_source = if readback { source.to_string() } else {
+        format!("{source},scale_d3d11=format=nv12,hwmap=derive_device=qsv,format=qsv")
+    };
+    let software_source = if readback { format!("{source},format=yuv420p") } else {
+        let format = if source.ends_with("format=nv12") { "nv12" } else { "bgra" };
+        format!("{source},hwdownload,format={format},format=yuv420p")
+    };
     let bitrate = format!("{}M", options.bitrate_mbps);
     let maxrate = format!(
         "{}M",
@@ -1369,7 +1262,7 @@ fn spawn_gpu_capture(
         .to_string();
     let mut encoders: Vec<(&'static str, String, Vec<String>)> = vec![
         (
-            "NVENC (GPU-resident)",
+            "NVIDIA NVENC",
             source.to_string(),
             vec![
                 "-c:v",
@@ -1400,7 +1293,7 @@ fn spawn_gpu_capture(
             .collect(),
         ),
         (
-            "AMD AMF (GPU-resident)",
+            "AMD AMF",
             source.to_string(),
             vec![
                 "-c:v",
@@ -1425,7 +1318,7 @@ fn spawn_gpu_capture(
             .collect(),
         ),
         (
-            "Intel Quick Sync (GPU-mapped)",
+            "Intel Quick Sync",
             qsv_source,
             vec![
                 "-c:v",
@@ -1533,7 +1426,7 @@ fn spawn_gpu_capture(
         // not expose this guard, so keep the hardware path compatible with
         // them rather than turning a performance safeguard into a startup
         // failure.
-        if has_bounded_filter_queue() {
+        if capture_features()?.bounded_queue {
             command.args(["-filter_buffered_frames", "4"]);
         }
         if let Some(adapter) = adapter {
@@ -1552,6 +1445,10 @@ fn spawn_gpu_capture(
             "cfr",
             "-movflags",
             RESILIENT_MP4_MOVFLAGS,
+            "-frag_duration",
+            "250000",
+            "-flush_packets",
+            "1",
             &destination,
         ]);
         command
@@ -1596,8 +1493,25 @@ fn spawn_gpu_capture(
                 }
             });
 
-            match first_frame_rx.recv_timeout(Duration::from_secs(4)) {
-                Ok(encoded_timeline) if matches!(child.try_wait(), Ok(None)) => {
+            let startup = Instant::now();
+            let mut first_progress = None;
+            while startup.elapsed() < Duration::from_secs(4) {
+                if !matches!(child.try_wait(), Ok(None)) { break; }
+                if first_progress.is_none() { first_progress = first_frame_rx.try_recv().ok(); }
+                // `frame` alone counts frames submitted to the encoder, even
+                // if it has emitted no packets. Wait for live media on disk.
+                if capture_has_media(progress.frame.load(Ordering::Relaxed),
+                    progress.out_time_us.load(Ordering::Relaxed),
+                    std::fs::metadata(&destination).map(|m| m.len()).unwrap_or(0)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let ready = first_progress.filter(|_| capture_has_media(progress.frame.load(Ordering::Relaxed),
+                progress.out_time_us.load(Ordering::Relaxed), std::fs::metadata(&destination).map(|m| m.len()).unwrap_or(0)))
+                .map(|_| Duration::from_micros(progress.out_time_us.load(Ordering::Relaxed)));
+            match ready {
+                Some(encoded_timeline) if matches!(child.try_wait(), Ok(None)) => {
                     let Some(stdin) = child.stdin.take() else {
                         let _ = child.kill();
                         let _ = child.wait();
@@ -1621,6 +1535,10 @@ fn spawn_gpu_capture(
                     let _ = progress_reader.join();
                     let diagnostics = stderr_reader.join().unwrap_or_default();
                     failures.push(format!("{name}: {}", if diagnostics.trim().is_empty() { "No frames received from the capture target" } else { diagnostics.trim() }));
+                    // A shared input-filter failure is identical for every
+                    // codec. Retry compatible resizing once, instead of
+                    // opening all vendor devices against the same bad graph.
+                    if source.contains("scale_d3d11=width=") && diagnostics.contains("Could not create the texture") { break; }
                 }
             }
           }
@@ -1637,6 +1555,10 @@ fn spawn_gpu_capture(
         "[capture-start]"
     };
     Err(format!("{category} Desktop capture could not start. Encoder attempt diagnostics:\n{diagnostics}"))
+}
+
+fn capture_has_media(frames: u64, time_us: u64, bytes: u64) -> bool {
+    frames >= 2 && time_us > 0 && bytes > 1_024
 }
 
 /// Parse one `-progress pipe:1` line. A progress block is complete only when
@@ -1758,7 +1680,7 @@ fn finalize_capture_parts(
 ) -> std::result::Result<(), String> {
     if parts.is_empty() {
         return Err(format!(
-            "Desktop capture produced no usable video: {diagnostics}"
+            "[capture-empty] Desktop capture produced no usable video: {diagnostics}"
         ));
     }
     let list_path = if parts.len() > 1 {
@@ -1984,7 +1906,7 @@ fn finalize_capture_parts(
         let _ = std::fs::remove_file(path);
     }
     Err(format!(
-        "Unable to prepare smooth editor playback: {}",
+        "[capture-save] Unable to prepare smooth editor playback: {}",
         attempts.join("; ")
     ))
 }
@@ -2146,6 +2068,134 @@ mod tests {
     };
 
     #[test]
+    #[ignore = "Live desktop test: creates an animated fixture, records all three modes, pauses/resumes and validates saved media"]
+    fn desktop_recording_round_trip() {
+        use super::*;
+        let fixture_running = Arc::new(AtomicBool::new(true));
+        let running = fixture_running.clone();
+        let animate = Arc::new(AtomicBool::new(true));
+        let fixture_animate = animate.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let fixture = thread::spawn(move || unsafe {
+            let window = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!("Snap capture test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 960, 540, None, None, None, None).unwrap();
+            sender.send(window.0 as usize).unwrap();
+            let mut message = MSG::default();
+            let mut tick = 0;
+            while running.load(Ordering::Relaxed) {
+                while PeekMessageW(&mut message, Some(window), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                if fixture_animate.load(Ordering::Relaxed) {
+                    let title = HSTRING::from(format!("Snap capture test — frame {tick}"));
+                    let _ = SetWindowTextW(window, &title);
+                }
+                tick += 1;
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = DestroyWindow(window);
+        });
+        let hwnd = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("test-results/recorder-native");
+        std::fs::create_dir_all(&directory).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let mut targets = Vec::new();
+            enumerate_monitors(&mut targets).unwrap();
+            let monitor = &targets[0];
+            let bounds = get_target_bounds(monitor.id.clone()).unwrap();
+            for (mode, target, region) in [
+                ("display", monitor.id.clone(), None),
+                ("region", monitor.id.clone(), Some(CaptureRegion { x: bounds.x + 50, y: bounds.y + 50, w: 800, h: 450 })),
+                ("window", format!("window:{hwnd}"), None),
+            ] {
+                let path = directory.join(format!("{mode}.mp4"));
+                let _ = std::fs::remove_file(&path);
+                let options = RecordingOptions::default();
+                let start = Instant::now();
+                start_recording_blocking(target, path.to_string_lossy().into_owned(), region, Some(options)).unwrap();
+                println!("{mode}: startup {:.2}s", start.elapsed().as_secs_f64());
+                thread::sleep(Duration::from_secs(4));
+                set_paused(true).unwrap();
+                thread::sleep(Duration::from_secs(1));
+                set_paused(false).unwrap();
+                // No repaints: the old FFmpeg produced no packets here and
+                // could not stop. The fixed engine must keep pacing frames.
+                animate.store(false, Ordering::Relaxed);
+                thread::sleep(Duration::from_secs(3));
+                let stop = Instant::now();
+                tauri::async_runtime::block_on(stop_recording()).unwrap();
+                println!("{mode}: stop {:.2}s", stop.elapsed().as_secs_f64());
+                validate_capture_segment(&path).unwrap();
+                assert!(capture_parts_are_cfr(&[path], options.fps));
+                animate.store(true, Ordering::Relaxed);
+            }
+        });
+        if result.is_err() { let _ = tauri::async_runtime::block_on(stop_recording()); }
+        fixture_running.store(false, Ordering::Relaxed);
+        fixture.join().unwrap();
+        if let Err(error) = result { std::panic::resume_unwind(error); }
+    }
+
+    #[test]
+    #[ignore = "Live desktop: exercises NV12 GPU resizing, Media Foundation and explicitly enabled CPU recording"]
+    fn desktop_encoder_compatibility() {
+        use super::*;
+        let mut targets = Vec::new();
+        enumerate_monitors(&mut targets).unwrap();
+        let target = &targets[0];
+        let bounds = get_target_bounds(target.id.clone()).unwrap();
+        let (adapter, output) = duplication_target(&target.id).unwrap();
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("test-results/recorder-native");
+        std::fs::create_dir_all(&directory).unwrap();
+        for (mode, excluded, software) in [
+            ("scaled-hardware", vec![], false),
+            ("media-foundation", vec!["NVIDIA NVENC", "AMD AMF", "Intel Quick Sync"], false),
+            ("cpu-opt-in", vec!["NVIDIA NVENC", "AMD AMF", "Intel Quick Sync", "Media Foundation hardware"], true),
+        ] {
+            let options = RecordingOptions { fps: 24, max_width: Some(1280), max_height: Some(720), allow_software_encoder: software, ..RecordingOptions::default() };
+            let source = duplication_source(output, bounds.w as u32, bounds.h as u32, options);
+            let path = directory.join(format!("{mode}.mp4"));
+            let exclusions = excluded.into_iter().map(str::to_string).collect();
+            let start = Instant::now();
+            let mut capture = spawn_gpu_capture(&source, Some(adapter), &path, options, target_gpu_vendor(&target.id), &exclusions).unwrap();
+            println!("{mode}: {} startup {:.2}s", capture.encoder, start.elapsed().as_secs_f64());
+            thread::sleep(Duration::from_secs(3));
+            assert!(capture.progress.frame.load(Ordering::Relaxed) >= 60);
+            let _ = capture.control.write_all(b"q\n");
+            drop(capture.control);
+            let clean = wait_for_ffmpeg(&mut capture.child);
+            let _ = capture.progress_reader.join();
+            let diagnostics = capture.stderr_reader.join().unwrap();
+            assert!(clean, "{mode}: {diagnostics}");
+            validate_capture_segment(&path).unwrap();
+            let mut probe = background_command("ffprobe");
+            probe.args(["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0"]).arg(&path);
+            let dimensions = crate::process::probe_output(probe).unwrap();
+            assert_eq!(String::from_utf8_lossy(&dimensions.stdout).trim(), "1280,720");
+        }
+    }
+
+    #[test]
+    fn startup_rejects_submitted_frames_without_written_video() {
+        assert!(!super::capture_has_media(120, 2_000_000, 28));
+        assert!(!super::capture_has_media(0, 0, 50_000));
+        assert!(super::capture_has_media(8, 250_000, 4_000));
+    }
+
+    #[test]
+    fn automatic_profile_leaves_headroom_on_shared_and_discrete_gpus() {
+        use super::*;
+        for (memory, expected, bitrate) in [(0, (1280, 720), 6), (8 * 1024 * 1024 * 1024, (1920, 1080), 10)] {
+            let options = automatic_options(GpuCapability { vendor: GpuVendor::Intel, dedicated_video_memory: memory }, 3840, 2160);
+            assert_eq!(constrained_size(3840, 2160, options), expected);
+            assert_eq!(options.fps, 30);
+            assert_eq!(options.bitrate_mbps, bitrate);
+            assert!(!options.allow_software_encoder);
+        }
+    }
+
+    #[test]
     fn display_stall_recovery_distinguishes_static_windows() {
         assert!(!super::display_capture_stalled(true, 1));
         assert!(super::display_capture_stalled(true, 2));
@@ -2271,7 +2321,7 @@ mod tests {
     #[test]
     fn game_display_source_keeps_scaling_and_capture_on_gpu() {
         let source=duplication_source(2,3840,2160,RecordingOptions::default());
-        assert!(source.starts_with("ddagrab=output_idx=2:framerate=60:draw_mouse=0:"));
+        assert!(source.starts_with("ddagrab=output_idx=2:framerate=30:draw_mouse=0:"));
         assert!(!source.contains("scale_d3d11"));
         assert!(!source.contains("hwdownload"));
         let native=duplication_source(0,1280,720,quality_options());
@@ -2300,14 +2350,14 @@ mod tests {
     }
 
     #[test]
-    fn live_capture_prefers_the_windows_scheduled_hardware_encoder() {
+    fn live_capture_prefers_the_capture_adapters_encoder() {
         assert!(
             GpuVendor::Nvidia.encoder_rank("Media Foundation hardware")
-                < GpuVendor::Nvidia.encoder_rank("NVENC (GPU-resident)")
+                > GpuVendor::Nvidia.encoder_rank("NVIDIA NVENC")
         );
         assert!(
             GpuVendor::Intel.encoder_rank("Media Foundation hardware")
-                < GpuVendor::Intel.encoder_rank("Intel Quick Sync (GPU-mapped)")
+                > GpuVendor::Intel.encoder_rank("Intel Quick Sync")
         );
     }
 
@@ -2380,13 +2430,11 @@ mod tests {
     fn native_quality_retains_pixels_and_manual_limits_preserve_aspect() {
         let native = RecordingOptions::default();
         assert_eq!(constrained_size(3840, 2160, native), (3840, 2160));
-        assert_eq!(super::native_capture_bitrate(1920 * 1080), 24);
-        assert_eq!(super::native_capture_bitrate(3840 * 2160), 50);
         let options = RecordingOptions { max_width: Some(1920), max_height: Some(1080), ..native };
         assert_eq!(constrained_size(3840, 2160, options), (1920, 1080));
         assert_eq!(
             editor_ready_fps_filter(options.fps),
-            "fps=fps=60:round=near:start_time=0"
+            "fps=fps=30:round=near:start_time=0"
         );
     }
 

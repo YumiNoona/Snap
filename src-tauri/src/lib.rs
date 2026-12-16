@@ -14,6 +14,7 @@ mod editor_cache;
 mod editor_sources;
 mod link_install;
 mod media_protocol;
+mod media_engine;
 mod recording_health;
 mod input_hook;
 mod mobile;
@@ -655,6 +656,7 @@ fn begin_region_selection(app: tauri::AppHandle) -> Result<capture::TargetBounds
         .ok_or("No monitor available")?;
     let position = *monitor.position();
     let size = *monitor.size();
+    window.set_background_color(Some(Color(0, 0, 0, 0))).map_err(|e| e.to_string())?;
     window.set_always_on_top(true).map_err(|e| e.to_string())?;
     window
         .set_position(tauri::PhysicalPosition::new(position.x, position.y))
@@ -678,6 +680,7 @@ fn end_region_selection(app: tauri::AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("main")
         .ok_or("Main window not found")?;
+    window.set_background_color(Some(Color(11, 13, 18, 255))).map_err(|e| e.to_string())?;
     window.set_always_on_top(false).map_err(|e| e.to_string())?;
     window
         .set_size(tauri::LogicalSize::new(1180.0, 340.0))
@@ -1707,7 +1710,12 @@ fn update_recording_session(
 }
 
 #[tauri::command]
-fn recover_recording_sessions() -> std::result::Result<Vec<RecoveredRecordingSession>, String> {
+async fn recover_recording_sessions() -> std::result::Result<Vec<RecoveredRecordingSession>, String> {
+    tauri::async_runtime::spawn_blocking(recover_recording_sessions_blocking).await
+        .map_err(|e| format!("Recording recovery worker failed: {e}"))?
+}
+
+fn recover_recording_sessions_blocking() -> std::result::Result<Vec<RecoveredRecordingSession>, String> {
     let library = PathBuf::from(capture::get_videos_dir()?);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1952,6 +1960,9 @@ pub fn run() {
                 if window.label() == "editor" {
                     auto_clips::cancel();
                     editor_sources::cancel_link();
+                    if !cfg!(feature = "editor-only") && recording_session::get_recording_session_state().ok().flatten().is_none() {
+                        show_recorder(window.app_handle());
+                    }
                 }
                 export::discard_export_sink_for_window(window.label());
                 export::motion::discard_for_window(window.label());

@@ -9,6 +9,11 @@ export default function MicrophoneFluid({ device, enabled }: { device: string; e
   const [level, setLevel] = useState(0);
   const id = useId().replace(/:/g, "");
   useEffect(() => {
+    if (!enabled || device === "disabled") {
+      setLevel(0);
+      void invoke("microphone_preview_level", { micDeviceId: "disabled" }).catch(() => {});
+      return;
+    }
     let cancelled = false, timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
       if (cancelled) return;
@@ -17,7 +22,7 @@ export default function MicrophoneFluid({ device, enabled }: { device: string; e
         const peak = await invoke<number>("microphone_preview_level", { micDeviceId: active ? device : "disabled" });
         if (!cancelled) setLevel(previous => active ? Math.max(fluidLevel(peak), previous * .72) : 0);
       } catch { if (!cancelled) setLevel(0); }
-      if (!cancelled) timer = setTimeout(tick, 100);
+      if (!cancelled) timer = setTimeout(tick, active ? 100 : 1000);
     };
     void tick();
     return () => { cancelled = true; clearTimeout(timer); void invoke("microphone_preview_level", { micDeviceId: "disabled" }).catch(() => {}); };

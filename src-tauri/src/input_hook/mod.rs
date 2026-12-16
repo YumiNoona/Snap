@@ -27,6 +27,7 @@ static PAUSE_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
 static PAUSED_ACCUM_MS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_START_MS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_START_QPC_100NS: AtomicU64 = AtomicU64::new(0);
+static RESUME_MEDIA_LEAD_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The single shared writer. None when not logging, Some when logging.
 static ACTIVE_WRITER: Mutex<Option<BufWriter<File>>> = Mutex::new(None);
@@ -404,6 +405,7 @@ pub async fn start_input_logging(
     PAUSED_ACCUM_MS.store(0, Ordering::SeqCst);
     CAPTURE_START_MS.store(0, Ordering::SeqCst);
     CAPTURE_START_QPC_100NS.store(0, Ordering::SeqCst);
+    RESUME_MEDIA_LEAD_MS.store(0, Ordering::SeqCst);
     *PAUSE_STARTED.lock().map_err(|e| e.to_string())? = None;
     IS_PAUSED.store(false, Ordering::SeqCst);
 
@@ -476,6 +478,15 @@ pub fn mark_capture_start_with_lead(startup_lead: Duration) {
     }
 }
 
+/// The resumed video already contains frames while startup verifies a written
+/// fragment. Exclude only the true pause from audio/input's shared clock, not
+/// this encoded lead, otherwise every resume shifts audio toward the start.
+pub fn mark_capture_resume_with_lead(lead: Duration) {
+    if IS_PAUSED.load(Ordering::Acquire) {
+        RESUME_MEDIA_LEAD_MS.store(lead.as_millis() as u64, Ordering::Release);
+    }
+}
+
 /// Convert WASAPI's packet QPC timestamp (100 ns units) to the encoded video
 /// timeline. Unlike callback arrival time, this remains stable when the audio
 /// thread is scheduled late or a driver returns several buffered packets.
@@ -530,11 +541,13 @@ pub fn mark_capture_end(frames_sent: u64, fps: u32) {
 pub fn set_input_paused(paused: bool) -> std::result::Result<(), String> {
     let was_paused = IS_PAUSED.load(Ordering::SeqCst);
     if paused && !was_paused {
+        RESUME_MEDIA_LEAD_MS.store(0, Ordering::Release);
         IS_PAUSED.store(true, Ordering::SeqCst);
         *PAUSE_STARTED.lock().map_err(|e| e.to_string())? = Some(Instant::now());
     } else if !paused && was_paused {
         if let Some(start) = PAUSE_STARTED.lock().map_err(|e| e.to_string())?.take() {
-            PAUSED_ACCUM_MS.fetch_add(start.elapsed().as_millis() as u64, Ordering::SeqCst);
+            let excluded = (start.elapsed().as_millis() as u64).saturating_sub(RESUME_MEDIA_LEAD_MS.swap(0, Ordering::AcqRel));
+            PAUSED_ACCUM_MS.fetch_add(excluded, Ordering::SeqCst);
         }
         IS_PAUSED.store(false, Ordering::SeqCst);
     }

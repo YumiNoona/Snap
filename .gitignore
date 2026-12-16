@@ -120,3 +120,4 @@ playwright-report/
 *.snapexport.*
 *.snapproj.bak
 *.snapproj.tmp
+src-tauri/resources/media-tools/

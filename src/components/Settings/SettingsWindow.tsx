@@ -183,14 +183,14 @@ export default function SettingsWindow() {
                   <button className={settings.recordingPerformanceMode === "manual" ? "active" : ""} onClick={() => change("recordingPerformanceMode", "manual")}><strong>Manual</strong><small>Choose limits</small></button>
                 </div>
                 <div className={`recording-performance-grid ${settings.recordingPerformanceMode === "automatic" ? "disabled" : ""}`} aria-disabled={settings.recordingPerformanceMode === "automatic"}>
-                  <label><span>Frame rate</span><select disabled={settings.recordingPerformanceMode === "automatic"} value={settings.recordingFps} onChange={(event) => change("recordingFps", Number(event.target.value) === 60 ? 60 : Number(event.target.value) === 24 ? 24 : 30)}><option value={24}>24 FPS · lowest load</option><option value={30}>30 FPS · lower load</option><option value={60}>60 FPS · recommended</option></select></label>
+                  <label><span>Frame rate</span><select disabled={settings.recordingPerformanceMode === "automatic"} value={settings.recordingFps} onChange={(event) => change("recordingFps", Number(event.target.value) === 60 ? 60 : Number(event.target.value) === 24 ? 24 : 30)}><option value={24}>24 FPS · lowest load</option><option value={30}>30 FPS · lower load</option><option value={60}>60 FPS · smooth motion</option></select></label>
                   <label><span>Maximum resolution</span><select disabled={settings.recordingPerformanceMode === "automatic"} value={settings.recordingResolution} onChange={(event) => change("recordingResolution", event.target.value as AppSettings["recordingResolution"])}><option value="720p">720p · compatibility</option><option value="1080p">1080p · lower load</option><option value="native">Native display · sharp text</option></select></label>
                   <label className="recording-bitrate-control"><span>Video bitrate <strong>{settings.recordingBitrateMbps} Mbps</strong></span><input disabled={settings.recordingPerformanceMode === "automatic"} type="range" min={2} max={50} step={1} value={settings.recordingBitrateMbps} onChange={(event) => change("recordingBitrateMbps", Number(event.target.value))} /></label>
                 </div>
                 {settings.recordingPerformanceMode === "automatic" && settings.automaticRecordingProfile && (
                   <div className="automatic-profile-status">
-                    <span><strong>PC check complete</strong><small>{settings.automaticRecordingProfile.summary}</small></span>
-                    <button type="button" onClick={() => change("automaticRecordingProfile", null)}>Re-test this PC</button>
+                    <span><strong>Low-load capture profile</strong><small>{settings.automaticRecordingProfile.summary}</small></span>
+                    <button type="button" onClick={() => change("automaticRecordingProfile", null)}>Reset profile</button>
                   </div>
                 )}
               </section>

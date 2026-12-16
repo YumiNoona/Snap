@@ -20,7 +20,7 @@ export interface AutomaticRecordingProfile {
   };
 }
 
-export const AUTOMATIC_PROFILE_VERSION = 5;
+export const AUTOMATIC_PROFILE_VERSION = 6;
 
 export interface AppSettings {
   borderStyle: BorderStyle;
@@ -45,8 +45,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoCheckUpdates: true,
   showRecordingDataFiles: false,
   recordingPerformanceMode: "automatic",
-  recordingFps: 60,
-  recordingBitrateMbps: 24,
+  recordingFps: 30,
+  recordingBitrateMbps: 10,
   recordingResolution: "native",
   allowSoftwareEncoder: false,
   automaticRecordingProfile: null,

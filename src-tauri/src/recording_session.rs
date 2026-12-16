@@ -43,6 +43,7 @@ struct ActiveSession {
     cancel_requested: Arc<AtomicBool>,
     video_path: String,
     audio_dir: String,
+    track_notices: Vec<String>,
 }
 
 static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
@@ -225,6 +226,7 @@ pub async fn start_recording_session(
             cancel_requested: cancel_requested.clone(),
             video_path: request.video_path.clone(),
             audio_dir: request.audio_dir.clone(),
+            track_notices: Vec::new(),
         });
     }
     emit_snapshot(&app, &initial);
@@ -316,6 +318,7 @@ pub async fn start_recording_session(
         None,
     )?;
 
+    let mut track_notices = Vec::new();
     let camera_fps = request
         .recording_options
         .unwrap_or_default()
@@ -329,15 +332,7 @@ pub async fn start_recording_session(
     .await
     {
         let _ = crate::camera::stop_camera_capture().await;
-        let _ = crate::capture::stop_recording().await;
-        let _ = crate::input_hook::stop_input_logging().await;
-        finish_session(
-            &app,
-            &request.session_id,
-            RecordingPhase::Failed,
-            Some(error.clone()),
-        );
-        return Err(error);
+        track_notices.push(format!("Camera could not start; screen recording continues: {error}"));
     }
 
     let audio_process_id = crate::capture::process_id_for_target(&request.target_id);
@@ -350,16 +345,17 @@ pub async fn start_recording_session(
     .await
     {
         let _ = crate::audio::stop_audio_capture().await;
-        let _ = crate::camera::stop_camera_capture().await;
-        let _ = crate::capture::stop_recording().await;
-        let _ = crate::input_hook::stop_input_logging().await;
-        finish_session(
-            &app,
-            &request.session_id,
-            RecordingPhase::Failed,
-            Some(error.clone()),
-        );
-        return Err(error);
+        track_notices.push(format!("Audio could not start; screen recording continues: {error}"));
+    }
+    if !track_notices.is_empty() {
+        let snapshot = {
+            let mut guard = SESSION.lock().map_err(|e| e.to_string())?;
+            let active = guard.as_mut().ok_or("Recording session disappeared")?;
+            active.snapshot.error = Some(track_notices.join("; "));
+            active.track_notices = track_notices;
+            active.snapshot.clone()
+        };
+        emit_snapshot(&app, &snapshot);
     }
 
     let snapshot = get_recording_session_state()?
@@ -484,12 +480,12 @@ pub async fn stop_recording_session(
     if current.session_id != session_id {
         return Err("Recording command belongs to a stale session".to_string());
     }
-    let (video_path, audio_dir) = {
+    let (video_path, audio_dir, mut notices) = {
         let guard = SESSION.lock().map_err(|value| value.to_string())?;
         let active = guard
             .as_ref()
             .ok_or_else(|| "No recording session is active".to_string())?;
-        (active.video_path.clone(), active.audio_dir.clone())
+        (active.video_path.clone(), active.audio_dir.clone(), active.track_notices.clone())
     };
     if matches!(
         current.phase,
@@ -514,7 +510,6 @@ pub async fn stop_recording_session(
     );
 
     let mut failures = Vec::new();
-    let mut notices = Vec::new();
     if let Err(error) = video {
         failures.push(format!("video: {error}"));
     }
@@ -527,10 +522,10 @@ pub async fn stop_recording_session(
     }
     match audio {
         Ok(report) => notices.extend(report.warnings),
-        Err(error) => failures.push(format!("audio: {error}")),
+        Err(error) => notices.push(format!("Audio track warning: {error}")),
     }
     if let Err(error) = input {
-        failures.push(format!("input: {error}"));
+        notices.push(format!("Cursor input track warning: {error}"));
     }
     if !failures.is_empty() {
         let error = failures.join("; ");

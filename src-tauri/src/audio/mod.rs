@@ -87,10 +87,21 @@ static AUDIO_STATE: Mutex<Option<AudioCaptureHandle>> = Mutex::new(None);
 // ── Enumerate devices ────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn enumerate_audio_devices() -> std::result::Result<Vec<AudioDevice>, String> {
-    eprintln!("[Snap Audio] Step 1: enumerating audio devices...");
+pub async fn enumerate_audio_devices() -> std::result::Result<Vec<AudioDevice>, String> {
+    // Device drivers may block. A synchronous Tauri command runs on the window
+    // event loop and freezes every recorder control, including region sizing.
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    thread::spawn(move || {
+        let initialized = initialize_mta().is_ok();
+        let result = enumerate_audio_devices_blocking();
+        if initialized { deinitialize(); }
+        let _ = sender.send(result);
+    });
+    receiver.await.map_err(|_| "Audio discovery worker failed".to_string())?
+}
 
-    let _ = initialize_mta();
+fn enumerate_audio_devices_blocking() -> std::result::Result<Vec<AudioDevice>, String> {
+    eprintln!("[Snap Audio] Step 1: enumerating audio devices...");
 
     let enumerator =
         DeviceEnumerator::new().map_err(|e| format!("DeviceEnumerator failed: {e}"))?;
@@ -310,11 +321,11 @@ pub async fn attach_audio_to_video(
             command.arg("-i").arg(track);
         }
         if tracks.len() == 1 {
-            command.args(["-map", "0:v:0", "-map", "1:a:0"]);
+            command.args(["-map", "0:v:0", "-map", "1:a:0", "-af", "apad"]);
         } else {
             command.args([
                 "-filter_complex",
-                "[1:a:0][2:a:0]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95[a]",
+                "[1:a:0][2:a:0]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95,apad[a]",
                 "-map",
                 "0:v:0",
                 "-map",
@@ -1115,7 +1126,7 @@ fn capture_loopback(
         .stop_stream()
         .map_err(|e| format!("Stop loopback: {e}"))?;
 
-    let final_elapsed = timeline.elapsed(false);
+    let final_elapsed = Duration::from_millis(crate::input_hook::capture_timeline_elapsed_ms()).max(timeline.elapsed(false));
     finish_audio_timeline(
         &mut file,
         final_elapsed,
@@ -1323,7 +1334,7 @@ fn capture_microphone(
         .stop_stream()
         .map_err(|e| format!("Stop mic: {e}"))?;
 
-    let final_elapsed = timeline.elapsed(false);
+    let final_elapsed = Duration::from_millis(crate::input_hook::capture_timeline_elapsed_ms()).max(timeline.elapsed(false));
     finish_audio_timeline(
         &mut file,
         final_elapsed,
@@ -1341,6 +1352,23 @@ fn capture_microphone(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "Requires FFmpeg; verifies short/silent audio cannot truncate a saved screen recording"]
+    fn audio_mux_preserves_the_entire_video() {
+        let directory = std::env::temp_dir().join(format!("snap-audio-mux-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let video = directory.join("video.mp4");
+        let output = crate::process::background_command("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=30:d=2", "-c:v", "libx264"]).arg(&video).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output = crate::process::background_command("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "0.2"]).arg(directory.join("system_audio.wav")).output().unwrap();
+        assert!(output.status.success());
+        tauri::async_runtime::block_on(super::attach_audio_to_video(video.to_string_lossy().into_owned(), directory.to_string_lossy().into_owned())).unwrap();
+        let output = crate::process::background_command("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"]).arg(&video).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "60");
+        for file in [video, directory.join("system_audio.wav")] { std::fs::remove_file(file).unwrap(); }
+        std::fs::remove_dir(directory).unwrap();
+    }
+
     #[test]
     fn pcm_level_preserves_samples_split_across_ring_wrap() {
         let mut bytes = std::collections::VecDeque::with_capacity(8);

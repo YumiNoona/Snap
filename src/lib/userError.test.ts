@@ -23,3 +23,9 @@ it("distinguishes capture and resizing failures from unavailable hardware", () =
   expect(userError("[capture-process] NVENC: access denied")).toContain("engine could not launch");
   expect(userError("No working hardware H.264 encoder was detected")).toContain("hardware encoder");
 });
+
+it("explains capture engine, empty recording and finalization failures without exposing diagnostics", () => {
+  expect(userError("[capture-engine] old FFmpeg at C:\\private")).toContain("Windows capture fix");
+  expect(userError("[capture-empty] header only at C:\\private")).toContain("stopped delivering video");
+  expect(userError("[capture-save] C:\\private")).toContain("recovery files");
+});

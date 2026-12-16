@@ -1,5 +1,45 @@
 # Windows capture and game compatibility
 
+## 9.8.3 recorder repair
+
+FFmpeg 8.1.2's Windows Graphics Capture source delivered frames only when its
+content changed. A real region test reported startup but left only a 28-byte
+MP4 header and timed out on pause. An FPS filter could not supply missing live
+input. FFmpeg's [idle-frame fix](https://github.com/FFmpeg/FFmpeg/commit/9627f97678)
+addresses this behavior. Snap now pins the 2026-12-14 Gyan engine, verifies its
+`dup_frames` capability, and enables it explicitly. Feature caches follow the
+executable path so installation works without restarting Snap.
+
+Startup additionally requires advancing media timestamps and written video,
+not just the encoder's submitted-frame counter. Short fragments are flushed
+throughout recording, and the normal save path remains a stream copy.
+
+Automatic now caps capture at 30 FPS, 1080p/10 Mbps on larger discrete adapters
+or 720p/6 Mbps on small/shared-memory adapters. It does not run synthetic
+encoder probes. Actual recording startup tries the matching hardware encoder
+first, followed by hardware alternatives; CPU encoding requires explicit opt-in.
+
+The tested RTX 4060 Ti also rejected `scale_d3d11` texture allocation. Snap now
+retries that shared filter failure once with bounded native resize and hardware
+encoding, retaining DDA's selected adapter/output and the requested dimensions.
+This frame-transfer fallback costs CPU bandwidth and is distinct from opting
+into software video encoding. The older scaler guidance below describes the
+previous behavior.
+
+Reproduce the live regression checks on an unlocked Windows desktop:
+
+```powershell
+node scripts/prepare-media-engine.mjs
+cargo test --manifest-path src-tauri/Cargo.toml install_pinned_engine -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml desktop_ -- --ignored --nocapture --test-threads=1
+```
+
+The tests create a temporary animated/static window and write recordings under
+`test-results/recorder-native`. See [release validation](release-9.8.3.md) for
+measurements and hardware limits. They cannot certify untested laptops or games.
+
+## Earlier capture investigations
+
 Full Screen now uses GPU-resident DXGI Desktop Duplication, resolving both the
 adapter and the output index from the selected monitor handle. Windows and
 custom regions keep Windows Graphics Capture. GPU encoding is still required;

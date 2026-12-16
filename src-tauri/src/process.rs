@@ -1,6 +1,43 @@
 use std::ffi::OsStr;
 use std::process::{Child, Command};
 use std::sync::OnceLock;
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+/// Bounded metadata probes. Drain both pipes while waiting so even verbose
+/// builds cannot deadlock or leave a startup worker waiting indefinitely.
+pub(crate) fn probe_output(mut command: Command) -> std::io::Result<std::process::Output> {
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read = |stream: Option<std::process::ChildStdout>| {
+        let mut bytes = Vec::new();
+        if let Some(mut stream) = stream { let _ = stream.read_to_end(&mut bytes); }
+        bytes
+    };
+    let out = std::thread::spawn(move || read(stdout));
+    let err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut stream) = stderr { let _ = stream.read_to_end(&mut bytes); }
+        bytes
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(match result { Err(error) => error, _ => std::io::Error::new(std::io::ErrorKind::TimedOut, "Media engine probe timed out") });
+            }
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    Ok(std::process::Output { status: status?, stdout, stderr })
+}
 
 /// Routine capture tracing is opt-in so normal and development recordings do
 /// not spam a terminal or pay for repeated console writes. Support traces can
@@ -24,6 +61,9 @@ fn resolve_media_tool(requested: &OsStr) -> Option<std::path::PathBuf> {
         return None;
     }
     let executable = format!("{name}.exe");
+    if name.eq_ignore_ascii_case("ffmpeg") || name.eq_ignore_ascii_case("ffprobe") {
+        if let Some(path) = crate::media_engine::installed(&name) { return Some(path); }
+    }
     let local = std::env::var("LOCALAPPDATA").ok()?;
     let local = std::path::PathBuf::from(local);
     for candidate in [

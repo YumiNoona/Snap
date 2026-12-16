@@ -322,6 +322,7 @@ mod tests {
         assert!(pack_cursor(4, 4, 0, 0, &[0; 64], &[0; 64]).is_err());
     }
     #[test]
+    #[ignore = "Live desktop test: requires a visible Windows Normal Select cursor; automation/remote desktops can supply an intentionally empty pointer"]
     fn exports_the_current_windows_normal_pointer() {
         let cursor = snapshot().unwrap();
         assert!(cursor.width > 0 && cursor.height > 0);
