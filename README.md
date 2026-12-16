@@ -22,7 +22,10 @@ as synchronized editable sources. Its editor adds automatic or manual camera
 movement, captions, cursor styling, backgrounds, annotations, and polished
 exports without uploading recordings to a cloud service.
 
-See [the 9.8.3 release notes](docs/release-9.8.3.md) for recorder fixes and full Snap, Recorder-only and Editor-only builds.
+Choose the Snap installer (recorder and editor together), standalone Snap
+(recorder and editor), or standalone Snap Editor (editing only) from the
+[latest release](https://github.com/YumiNoona/Snap/releases/latest).
+See [the 9.8.3 release notes](docs/release-9.8.3.md) for recorder fixes.
 
 ## What Snap includes
 

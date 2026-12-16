@@ -26,13 +26,12 @@ function Assert-WindowsX64Exe([string]$Path) {
 $originalDirectory = Get-Location
 try {
     Set-Location -LiteralPath $projectRoot
-    foreach ($edition in @('full','recorder','editor')) {
+    foreach ($edition in @('full','editor')) {
         $arguments = @('run','tauri','build','--','--no-bundle')
         if ($edition -ne 'full') { $arguments += @('--config',"src-tauri/tauri.$edition.conf.json",'--features',"$edition-only") }
         & npm @arguments
         if ($LASTEXITCODE -ne 0) { throw "The $edition build failed (exit $LASTEXITCODE)." }
         $assets = Get-ChildItem -LiteralPath (Join-Path $projectRoot 'dist\assets') -File
-        if ($edition -eq 'recorder' -and @($assets | Where-Object { $_.Name -match '^(Editor|AutoClips)-.*\.js$' }).Count) { throw 'Recorder build unexpectedly includes the editor UI.' }
         if ($edition -eq 'editor' -and @($assets | Where-Object { $_.Name -match '^(RecorderLauncher|RecordingDock|RecordingOverlay|DeviceView)-.*\.js$' }).Count) { throw 'Editor build unexpectedly includes the recorder UI.' }
         $name = if ($edition -eq 'full') { "Snap_${Version}_x64.exe" } else { "Snap_$((Get-Culture).TextInfo.ToTitleCase($edition))_${Version}_x64.exe" }
         $source = Join-Path $projectRoot 'src-tauri\target\release\snap.exe'
@@ -48,8 +47,8 @@ try {
         $buildRecords += [ordered]@{ edition = $edition; file = $name; product = $product; version = $Version; bytes = $binary.Length; sha256 = $digest }
         Write-Host "Prepared $name ($digest)"
     }
-    if (@($buildRecords.sha256 | Select-Object -Unique).Count -ne 3) { throw 'The three editions must be distinct builds.' }
+    if (@($buildRecords.sha256 | Select-Object -Unique).Count -ne 2) { throw 'Snap and Snap Editor must be distinct builds.' }
     $record = [ordered]@{ version = $Version; builtAt = [DateTime]::UtcNow.ToString('o'); architecture = 'x64'; editions = $buildRecords }
     [IO.File]::WriteAllText((Join-Path $OutputDirectory 'build-info.json'), ($record | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
-    Write-Host "Verified all three editions in $OutputDirectory"
+    Write-Host "Verified Snap and Snap Editor in $OutputDirectory"
 } finally { Set-Location -LiteralPath $originalDirectory }

@@ -71,7 +71,7 @@
   "bundle": {
     "active": true,
     "resources": { "resources/media-tools/": "media-tools/" },
-    "targets": "all",
+    "targets": ["nsis"],
     "createUpdaterArtifacts": true,
     "icon": [
       "icons/snap.png",

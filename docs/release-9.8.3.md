@@ -31,8 +31,11 @@ power modes, multiple displays, HDR, protected applications and exclusive
 fullscreen games require separate hardware validation; these tests do not
 establish universal compatibility.
 
-The three standalone builds are `Snap_9.8.3_x64.exe`,
-`Snap_Recorder_9.8.3_x64.exe`, and `Snap_Editor_9.8.3_x64.exe`.
-The Recorder build excludes the editor frontend. The installer contains the
+The downloads are `Snap_9.8.3_x64-setup.exe` (installs recorder and editor),
+`Snap_9.8.3_x64.exe` (standalone recorder and editor), and
+`Snap_Editor_9.8.3_x64.exe` (standalone editing only).
+`latest.json` remains for existing in-app updates; signatures are embedded in
+that manifest and checksums remain in build records. GitHub adds source archives
+automatically. The installer contains the
 engine binaries and GPL license; engine provenance and SHA-256 are recorded in
 `src-tauri/resources/media-engine.json`.

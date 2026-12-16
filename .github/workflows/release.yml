@@ -43,7 +43,7 @@ jobs:
       - name: Verify native behavior
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
 
-      - name: Build the three standalone editions
+      - name: Build standalone Snap and Snap Editor
         shell: pwsh
         run: ./scripts/Build-Snap-Editions.ps1 -Version ((Get-Content package.json -Raw | ConvertFrom-Json).version)
 
@@ -57,7 +57,19 @@ jobs:
           tagName: v__VERSION__
           releaseName: "Snap v__VERSION__"
           releaseBody: |
-            - Three standalone editions: full Snap, Snap Recorder and Snap Editor.
+            ## Downloads
+
+            | Download | Includes |
+            | --- | --- |
+            | [Snap installer](https://github.com/${{ github.repository }}/releases/download/v__VERSION__/Snap___VERSION___x64-setup.exe) | Recorder and editor, with the capture engine included |
+            | [Standalone Snap](https://github.com/${{ github.repository }}/releases/download/v__VERSION__/Snap___VERSION___x64.exe) | Recorder and editor together |
+            | [Standalone Snap Editor](https://github.com/${{ github.repository }}/releases/download/v__VERSION__/Snap_Editor___VERSION___x64.exe) | Editor only |
+
+            `latest.json` supports automatic updates. GitHub also adds source-code archives automatically.
+
+            ## Changes
+
+            - Snap installer includes recording and editing, plus standalone Snap and Editor-only EXEs.
             - Fixed static window and custom-region capture stalls and header-only recording failures with a pinned, verified Windows capture engine.
             - Recorder controls respond during independent device discovery; preparation and save errors stay visible.
             - Lower-load Automatic recording, matching GPU encoder selection, compatible resizing, and working opt-in CPU encoding.
@@ -66,10 +78,10 @@ jobs:
           releaseDraft: false
           prerelease: false
           uploadUpdaterJson: true
-          uploadUpdaterSignatures: true
+          uploadUpdaterSignatures: false
           updaterJsonPreferNsis: true
 
-      - name: Upload standalone editions and checksums
+      - name: Upload the two standalone EXEs
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -78,7 +90,8 @@ jobs:
           $tag = "v$version"
           $view = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Published release lookup failed.' }
-          foreach ($file in Get-ChildItem -LiteralPath "release-artifacts/v$version" -File | Where-Object { $_.Name -match '\.exe(\.sha256)?$' }) {
+          foreach ($name in @("Snap_${version}_x64.exe", "Snap_Editor_${version}_x64.exe")) {
+            $file = Get-Item -LiteralPath "release-artifacts/v$version/$name"
             if (@($view.assets | Where-Object { $_.name -eq $file.Name }).Count) {
               Write-Host "Keeping existing asset $($file.Name)."
             } else {
@@ -86,3 +99,9 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "Upload failed: $($file.Name)" }
             }
           }
+
+      - name: Verify the compact release layout
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/Sync-Snap-ReleaseAssets.ps1 -Repository $env:GITHUB_REPOSITORY -Apply

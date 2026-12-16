@@ -59,7 +59,7 @@ $releaseJson = & gh api $view.apiUrl
 Check-Exit 'Release asset lookup by ID'
 $release = $releaseJson | ConvertFrom-Json
 if ($release.draft -or $release.tag_name -ne $tag) { throw 'The installer workflow has not published the expected release.' }
-foreach ($file in @($executable, $checksum)) {
+foreach ($file in @($executable)) {
     $name = Split-Path $file -Leaf
     $asset = $release.assets | Where-Object { $_.name -eq $name } | Select-Object -First 1
     if ($asset) {
@@ -73,8 +73,9 @@ foreach ($file in @($executable, $checksum)) {
 $publishedJson = & gh release view $tag --repo $repository --json 'url,assets'
 Check-Exit 'Final release verification'
 $published = $publishedJson | ConvertFrom-Json
-foreach ($required in @("Snap_${Version}_x64.exe", "Snap_${Version}_x64-setup.exe", 'latest.json')) {
+foreach ($required in @("Snap_${Version}_x64.exe", "Snap_Editor_${Version}_x64.exe", "Snap_${Version}_x64-setup.exe", 'latest.json')) {
     if (!@($published.assets | Where-Object { $_.name -eq $required }).Count) { throw "Release is missing $required." }
 }
+& (Join-Path $PSScriptRoot 'Sync-Snap-ReleaseAssets.ps1') -Version $Version -Repository $repository -Apply
 Write-Host $published.url
-Write-Host 'Verified standalone EXE, installer and updater manifest.'
+Write-Host 'Verified Snap installer, standalone Snap, standalone Editor and updater manifest.'
